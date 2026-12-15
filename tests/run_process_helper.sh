@@ -316,6 +316,16 @@ if [ -z "${DKCDBGMODE_ENV_VAL}" ]; then
 	DKCDBGMODE_ENV_VAL="silent"
 fi
 
+#
+# Check uid for sudo command
+#
+RUN_USER_ID=$(id -u)
+if [ -n "${RUN_USER_ID}" ] && [ "${RUN_USER_ID}" -eq 0 ]; then
+	SUDO_CMD=""
+else
+	SUDO_CMD="sudo"
+fi
+
 #----------------------------------------------------------
 # node path(relative path from SRCTOP) for k2hdkc
 #----------------------------------------------------------
@@ -342,7 +352,7 @@ if [ -z "${CURRENT_MSGMAX}" ]; then
 	CURRENT_MSGMAX=0
 fi
 if [ "${CURRENT_MSGMAX}" -lt 128 ]; then
-	if ! echo "128" | sudo tee /proc/sys/fs/mqueue/msg_max; then
+	if ! echo "128" | /bin/sh -c "${SUDO_CMD} tee /proc/sys/fs/mqueue/msg_max"; then
 		printf '[WARNING] could not set 128 to /proc/sys/fs/mqueue/msg_max (maybe it read-only file system), but continue... : '
 	fi
 fi

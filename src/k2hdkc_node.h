@@ -18,6 +18,9 @@
 #ifndef K2HDKC_NODE_H
 #define K2HDKC_NODE_H
 
+#include <mutex>
+#include <shared_mutex>
+
 #include "k2hdkc_common.h"
 #include "k2hdkc_cbs.h"
 
@@ -36,10 +39,11 @@ class K2hdkcNode : public Napi::ObjectWrap<K2hdkcNode>
 		~K2hdkcNode();
 
 	private:
-		static bool ParseArgumentsForOnetime(const Napi::CallbackInfo& info, K2hdkcNode* obj, size_t& argpos, std::string& conf, int16_t& ctlport, std::string& cuk, bool& auto_rejoin, bool& no_giveup_rejoin);
+		static bool ParseArgumentsForOnetime(const Napi::CallbackInfo& info, bool is_permanent, size_t& argpos, std::string& conf, int16_t& ctlport, std::string& cuk, bool& auto_rejoin, bool& no_giveup_rejoin);
 
 		void Clean(void);
-		bool IsInitialize(void);
+		bool IsInitialize(bool& initialized);	// Returns false if busy, otherwise writes the initialization state(never waits).
+		bool IsInitializeHasLock(void);			// Caller must already hold _stateMutex(shared or exclusive).
 
 		Napi::Value On(const Napi::CallbackInfo& info);
 		Napi::Value OnInit(const Napi::CallbackInfo& info);
@@ -103,7 +107,8 @@ class K2hdkcNode : public Napi::ObjectWrap<K2hdkcNode>
 		StackEmitCB	_cbs;
 
 	private:
-		K2hdkcSlave	_k2hdkcslave;
+		std::shared_mutex	_stateMutex;	// Outlives the native slave; workers retain this owner.
+		K2hdkcSlave			_k2hdkcslave;
 };
 
 #endif

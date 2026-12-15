@@ -283,6 +283,7 @@ describe('K2HDKC', function(){
 		expect(dkcobj.on('init', function(error: any)
 		{
 			expect(error).to.equal('Error: No configuration is associated to async worker');
+			expect(dkcobj.isPermanent()).to.be.a('boolean').to.be.false;
 			dkcobj.off('init');
 
 			dkcobj.clean();
@@ -291,7 +292,6 @@ describe('K2HDKC', function(){
 
 		// do
 		expect(dkcobj.init()).to.be.a('boolean').to.be.true;
-		expect(dkcobj.isPermanent()).to.be.a('boolean').to.be.false;
 	});
 
 	//
@@ -304,6 +304,7 @@ describe('K2HDKC', function(){
 		expect(dkcobj.onInit(function(error: any)
 		{
 			expect(error).to.equal('Error: No configuration is associated to async worker');
+			expect(dkcobj.isPermanent()).to.be.a('boolean').to.be.false;
 			dkcobj.offInit();
 
 			dkcobj.clean();
@@ -312,7 +313,6 @@ describe('K2HDKC', function(){
 
 		// do
 		expect(dkcobj.init()).to.be.a('boolean').to.be.true;
-		expect(dkcobj.isPermanent()).to.be.a('boolean').to.be.false;
 	});
 
 	//
