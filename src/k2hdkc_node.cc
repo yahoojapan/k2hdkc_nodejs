@@ -15,6 +15,8 @@
  * REVISION:
  */
 
+#include <vector>
+
 #include "k2hdkc_node.h"
 #include "k2hdkc_node_async.h"
 
@@ -139,9 +141,9 @@ Napi::FunctionReference	K2hdkcNode::constructor;
 //
 // This macro gets argpos argument, which means next position for info value array.
 //
-bool K2hdkcNode::ParseArgumentsForOnetime(const Napi::CallbackInfo& info, K2hdkcNode* obj, size_t& argpos, std::string& conf, int16_t& ctlport, std::string& cuk, bool& auto_rejoin, bool& no_giveup_rejoin)
+bool K2hdkcNode::ParseArgumentsForOnetime(const Napi::CallbackInfo& info, bool is_permanent, size_t& argpos, std::string& conf, int16_t& ctlport, std::string& cuk, bool& auto_rejoin, bool& no_giveup_rejoin)
 {
-	if(obj && obj->IsInitialize()){
+	if(is_permanent){
 		return true;
 	}
 
@@ -243,7 +245,7 @@ bool K2hdkcNode::ParseArgumentsForOnetime(const Napi::CallbackInfo& info, K2hdkc
 //---------------------------------------------------------
 // K2hdkcNode Methods
 //---------------------------------------------------------
-K2hdkcNode::K2hdkcNode(const Napi::CallbackInfo& info) : Napi::ObjectWrap<K2hdkcNode>(info), _cbs(), _k2hdkcslave()
+K2hdkcNode::K2hdkcNode(const Napi::CallbackInfo& info) : Napi::ObjectWrap<K2hdkcNode>(info), _cbs(), _stateMutex(), _k2hdkcslave()
 {
 	// [NOTE]
 	// Perhaps due to an initialization order issue, these
@@ -279,7 +281,17 @@ void K2hdkcNode::Clean()
 	_k2hdkcslave.Clean(true);
 }
 
-bool K2hdkcNode::IsInitialize()
+bool K2hdkcNode::IsInitialize(bool& initialized)
+{
+	std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::try_to_lock);
+	if(!stateLock.owns_lock()){
+		return false;
+	}
+	initialized = IsInitializeHasLock();
+	return true;
+}
+
+bool K2hdkcNode::IsInitializeHasLock()
 {
 	// [NOTE]
 	// Should use K2hdkcSlave::IsInitialize(), but it's protected,
@@ -377,6 +389,8 @@ Napi::Object K2hdkcNode::NewInstance(const Napi::CallbackInfo& info)
     Napi::Object	obj			= constructor.Value().New({}).As<Napi::Object>();
 	K2hdkcNode*		pk2hdkcobj	= K2hdkcNode::Unwrap(obj.As<Napi::Object>());
 
+	std::unique_lock<std::shared_mutex>	stateLock(pk2hdkcobj->_stateMutex);
+
 	if(0 < info.Length()){
 		// called with arguments
 		//
@@ -390,7 +404,7 @@ Napi::Object K2hdkcNode::NewInstance(const Napi::CallbackInfo& info)
 		bool		no_giveup_rejoin= false;
 
 		// parse arguments
-		if(!K2hdkcNode::ParseArgumentsForOnetime(info, pk2hdkcobj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+		if(!K2hdkcNode::ParseArgumentsForOnetime(info, pk2hdkcobj->IsInitializeHasLock(), argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		    return scope.Escape(obj).As<Napi::Object>();
 		}
 		// check over arguments
@@ -1021,7 +1035,7 @@ Napi::Value K2hdkcNode::OffCasIncDec(const Napi::CallbackInfo& info)
  * @param[in] cbfunc			callback function.
  *
  * @return	returns true for success, false for failure
- *			If a callback is set, always return true.
+ *			Returns false without queuing work if the shared connection is in use.
  *
  */
 
@@ -1035,6 +1049,12 @@ Napi::Value K2hdkcNode::Init(const Napi::CallbackInfo& info)
 		return env.Undefined();
 	}
 	K2hdkcNode*	obj	= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
+
+	// Do not wait for native I/O on the JavaScript thread.
+	std::unique_lock<std::shared_mutex>	stateLock(obj->_stateMutex, std::try_to_lock);
+	if(!stateLock.owns_lock()){
+		return Napi::Boolean::New(env, false);
+	}
 
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
@@ -1059,7 +1079,7 @@ Napi::Value K2hdkcNode::Init(const Napi::CallbackInfo& info)
 			// If callback is set, it calls worker. But it returns error,
 			// because no configuration is specified.
 			//
-			InitWorker*	worker = new InitWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, false, false);
+			InitWorker*	worker = new InitWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, conf, ctlport, cuk, false, false);
 			worker->Queue();
 		}
 		return Napi::Boolean::New(env, true);
@@ -1071,7 +1091,7 @@ Napi::Value K2hdkcNode::Init(const Napi::CallbackInfo& info)
 		bool	no_giveup_rejoin= false;
 
 		// parse arguments
-		if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+		if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj->IsInitializeHasLock(), argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 			return env.Undefined();
 		}
 		if(argpos < info.Length() && info[argpos].IsFunction()){
@@ -1087,7 +1107,7 @@ Napi::Value K2hdkcNode::Init(const Napi::CallbackInfo& info)
 
 		// work
 		if(hasCallback){
-			InitWorker*	worker = new InitWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin);
+			InitWorker*	worker = new InitWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin);
 			worker->Queue();
 		}else{
 			// build permanent connection object
@@ -1114,7 +1134,7 @@ Napi::Value K2hdkcNode::Init(const Napi::CallbackInfo& info)
  * @brief	Deinitialize object for K2hdkcNode.
  *			If it has K2hdkcSlave object and open connection, close and destruct it.
  *
- * @return	returns always true.
+ * @return	returns false if the shared connection is in use; otherwise true.
  *
  */
 
@@ -1128,6 +1148,12 @@ Napi::Value K2hdkcNode::Clean(const Napi::CallbackInfo& info)
 		return env.Undefined();
 	}
 	K2hdkcNode*	obj	= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
+
+	// Do not wait for native I/O on the JavaScript thread.
+	std::unique_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::try_to_lock);
+	if(!stateLock.owns_lock()){
+		return Napi::Boolean::New(env, false);
+	}
 
 	obj->Clean();
 	return Napi::Boolean::New(env, true);
@@ -1157,7 +1183,12 @@ Napi::Value K2hdkcNode::IsPermanent(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*	obj	= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
-	bool result = obj->IsInitialize();
+	bool result;
+	if(!obj->IsInitialize(result)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	return Napi::Boolean::New(env, result);
 }
 
@@ -1228,6 +1259,12 @@ Napi::Value K2hdkcNode::GetValue(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -1244,7 +1281,7 @@ Napi::Value K2hdkcNode::GetValue(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -1359,17 +1396,30 @@ Napi::Value K2hdkcNode::GetValue(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		GetValueWorker*	worker = new GetValueWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, strsubkey, attrchk, strpass);
+		GetValueWorker*	worker = new GetValueWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, strsubkey, attrchk, strpass);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+		bool isStateLocked = false;
+
 		dkcres_type_t	rescode = DKC_NORESTYPE;
 		if(!strsubkey.empty()){
 			// subkey is specified, thus need to check the key has it.
 			K2hdkcComGetSubkeys*	pSubComObj;
-			if(!obj->IsInitialize()){
+			if(!isPermanent){
 				pSubComObj = GetOtSlaveK2hdkcComGetSubkeys(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 			}else{
+				if(!stateLock.try_lock()){
+					Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
+				isStateLocked = true;
+				if(!obj->IsInitializeHasLock()){
+					Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
 				pSubComObj = GetPmSlaveK2hdkcComGetSubkeys(&(obj->_k2hdkcslave));
 			}
 			if(!pSubComObj){
@@ -1409,9 +1459,20 @@ Napi::Value K2hdkcNode::GetValue(const Napi::CallbackInfo& info)
 
 		// get value
 		K2hdkcComGet*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComGet(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!isStateLocked){
+				if(!stateLock.try_lock()){
+					Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
+				//isStateLocked = true;		// value is never used after here
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComGet(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -1492,6 +1553,12 @@ Napi::Value K2hdkcNode::GetSubkeys(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -1508,7 +1575,7 @@ Napi::Value K2hdkcNode::GetSubkeys(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -1551,14 +1618,25 @@ Napi::Value K2hdkcNode::GetSubkeys(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		GetSubkeysWorker*	worker = new GetSubkeysWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, attrchk);
+		GetSubkeysWorker*	worker = new GetSubkeysWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, attrchk);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComGetSubkeys*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComGetSubkeys(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComGetSubkeys(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -1655,6 +1733,12 @@ Napi::Value K2hdkcNode::GetAttrs(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -1671,7 +1755,7 @@ Napi::Value K2hdkcNode::GetAttrs(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -1703,14 +1787,25 @@ Napi::Value K2hdkcNode::GetAttrs(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		GetAttrsWorker*	worker = new GetAttrsWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey);
+		GetAttrsWorker*	worker = new GetAttrsWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComGetAttrs*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComGetAttrs(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComGetAttrs(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -1832,6 +1927,12 @@ Napi::Value K2hdkcNode::SetValue(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -1848,7 +1949,7 @@ Napi::Value K2hdkcNode::SetValue(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -1957,18 +2058,29 @@ Napi::Value K2hdkcNode::SetValue(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		SetValueWorker*	worker = new SetValueWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, (is_val_set ? &strval : NULL), (is_subkey_set ? &strsubkey : NULL), (is_pass_set ? &strpass : NULL), expire);
+		SetValueWorker*	worker = new SetValueWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, (is_val_set ? &strval : NULL), (is_subkey_set ? &strsubkey : NULL), (is_pass_set ? &strpass : NULL), expire);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		dkcres_type_t	rescode = DKC_NORESTYPE;
 		bool			result	= false;
 		if(is_subkey_set){
 			// subkey is specified, set value into subkey
 			K2hdkcComAddSubkey*	pComObj;
-			if(!obj->IsInitialize()){
+			if(!isPermanent){
 				pComObj = GetOtSlaveK2hdkcComAddSubkey(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 			}else{
+				if(!stateLock.try_lock()){
+					Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
+				if(!obj->IsInitializeHasLock()){
+					Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
 				pComObj = GetPmSlaveK2hdkcComAddSubkey(&(obj->_k2hdkcslave));
 			}
 			if(!pComObj){
@@ -1980,9 +2092,17 @@ Napi::Value K2hdkcNode::SetValue(const Napi::CallbackInfo& info)
 		}else{
 			// set value to key
 			K2hdkcComSet*	pComObj;
-			if(!obj->IsInitialize()){
+			if(!isPermanent){
 				pComObj = GetOtSlaveK2hdkcComSet(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 			}else{
+				if(!stateLock.try_lock()){
+					Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
+				if(!obj->IsInitializeHasLock()){
+					Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
 				pComObj = GetPmSlaveK2hdkcComSet(&(obj->_k2hdkcslave));
 			}
 			if(!pComObj){
@@ -2055,6 +2175,12 @@ Napi::Value K2hdkcNode::SetSubkeys(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -2071,14 +2197,13 @@ Napi::Value K2hdkcNode::SetSubkeys(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
 	// target arguments
-	std::string		strkey;
-	unsigned char*	bysubkeys	= NULL;
-	size_t			skeylen		= 0UL;
+	std::string					strkey;
+	std::vector<unsigned char>	bysubkeys;
 
 	// target key arguments(for both ontime and permanent connection)
 	if(info.Length() <= argpos){
@@ -2116,10 +2241,21 @@ Napi::Value K2hdkcNode::SetSubkeys(const Napi::CallbackInfo& info)
 
 			// serialize
 			if(0UL < Subkeys.size()){
-				if(!Subkeys.Serialize(&bysubkeys, skeylen)){
+				unsigned char*	_bysubkeys	= NULL;
+				size_t			_skeylen	= 0UL;
+				if(!Subkeys.Serialize(&_bysubkeys, _skeylen)){
 					// failed to set subkey
 					return Napi::Boolean::New(env, false);
 				}
+				try{
+					if(_bysubkeys && 0UL < _skeylen){
+						bysubkeys.assign(_bysubkeys, _bysubkeys + _skeylen);
+					}
+				}catch(...){
+					DKC_FREE(_bysubkeys);
+					throw;
+				}
+				DKC_FREE(_bysubkeys);
 			}
 		}
 
@@ -2143,14 +2279,25 @@ Napi::Value K2hdkcNode::SetSubkeys(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		SetSubkeysWorker*	worker = new SetSubkeysWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, bysubkeys, skeylen);
+		SetSubkeysWorker*	worker = new SetSubkeysWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, (bysubkeys.empty() ? NULL : bysubkeys.data()), bysubkeys.size());
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComSetSubkeys*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComSetSubkeys(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComSetSubkeys(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -2160,9 +2307,9 @@ Napi::Value K2hdkcNode::SetSubkeys(const Napi::CallbackInfo& info)
 
 		bool			result	= false;
 		dkcres_type_t	rescode = DKC_NORESTYPE;
-		if(bysubkeys && 0UL < skeylen){
+		if(!bysubkeys.empty()){
 			// set subkeys to key
-			result = pComObj->CommandSend(reinterpret_cast<const unsigned char*>(strkey.c_str()), strkey.length() + 1, bysubkeys, skeylen, &rescode);
+			result = pComObj->CommandSend(reinterpret_cast<const unsigned char*>(strkey.c_str()), strkey.length() + 1, bysubkeys.data(), bysubkeys.size(), &rescode);
 		}else{
 			// clear subkeys
 			result = pComObj->ClearSubkeysCommandSend(reinterpret_cast<const unsigned char*>(strkey.c_str()), strkey.length() + 1, &rescode);
@@ -2253,6 +2400,12 @@ Napi::Value K2hdkcNode::SetAll(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -2269,17 +2422,16 @@ Napi::Value K2hdkcNode::SetAll(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
 	// target arguments
-	std::string		strkey;
-	std::string		strval;
-	unsigned char*	bysubkeys	= NULL;
-	size_t			skeylen		= 0UL;
-	std::string		strpass;
-	time_t			expire		= 0;
+	std::string					strkey;
+	std::string					strval;
+	std::vector<unsigned char>	bysubkeys;
+	std::string					strpass;
+	time_t						expire = 0;
 
 	// target key arguments(for both ontime and permanent connection)
 	if(info.Length() <= (argpos + 1)){
@@ -2324,10 +2476,21 @@ Napi::Value K2hdkcNode::SetAll(const Napi::CallbackInfo& info)
 
 			// serialize
 			if(0UL < Subkeys.size()){
-				if(!Subkeys.Serialize(&bysubkeys, skeylen)){
+				unsigned char*	_bysubkeys	= NULL;
+				size_t			_skeylen	= 0UL;
+				if(!Subkeys.Serialize(&_bysubkeys, _skeylen)){
 					// failed to set subkey
 					return Napi::Boolean::New(env, false);
 				}
+				try{
+					if(_bysubkeys && 0UL < _skeylen){
+						bysubkeys.assign(_bysubkeys, _bysubkeys + _skeylen);
+					}
+				}catch(...){
+					DKC_FREE(_bysubkeys);
+					throw;
+				}
+				DKC_FREE(_bysubkeys);
 			}
 		}
 
@@ -2398,18 +2561,31 @@ Napi::Value K2hdkcNode::SetAll(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		SetAllWorker*	worker = new SetAllWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, strval, bysubkeys, skeylen, strpass, expire);
+		SetAllWorker*	worker = new SetAllWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, strval, (bysubkeys.empty() ? NULL : bysubkeys.data()), bysubkeys.size(), strpass, expire);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		bool			result	= false;
 		dkcres_type_t	rescode = DKC_NORESTYPE;
 		if(!strpass.empty() && 0 < expire){
 			// set value with passphrase and expire, then the operation is separated.
 			K2hdkcComSet*	pComObj;
-			if(!obj->IsInitialize()){
+			if(!isPermanent){
 				pComObj = GetOtSlaveK2hdkcComSet(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 			}else{
+				if(!stateLock.try_lock()){
+					Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
+				//isStateLocked = true;		// value is never used after here
+
+				if(!obj->IsInitializeHasLock()){
+					Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
 				pComObj = GetPmSlaveK2hdkcComSet(&(obj->_k2hdkcslave));
 			}
 			if(!pComObj){
@@ -2422,9 +2598,9 @@ Napi::Value K2hdkcNode::SetAll(const Napi::CallbackInfo& info)
 			DKC_DELETE(pComObj);
 
 			// set subkeys
-			if(result && bysubkeys && 0UL < skeylen){
+			if(result && !bysubkeys.empty()){
 				K2hdkcComSetSubkeys*	pSubComObj;
-				if(!obj->IsInitialize()){
+				if(!isPermanent){
 					pSubComObj = GetOtSlaveK2hdkcComSetSubkeys(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 				}else{
 					pSubComObj = GetPmSlaveK2hdkcComSetSubkeys(&(obj->_k2hdkcslave));
@@ -2435,16 +2611,24 @@ Napi::Value K2hdkcNode::SetAll(const Napi::CallbackInfo& info)
 				}
 
 				// set subkeys to key
-				result = pSubComObj->CommandSend(reinterpret_cast<const unsigned char*>(strkey.c_str()), strkey.length() + 1, bysubkeys, skeylen, &rescode);
+				result = pSubComObj->CommandSend(reinterpret_cast<const unsigned char*>(strkey.c_str()), strkey.length() + 1, bysubkeys.data(), bysubkeys.size(), &rescode);
 				DKC_DELETE(pSubComObj);
 			}
 
 		}else{
 			// no passphrase and no expire, then one action
 			K2hdkcComSetAll*	pComObj;
-			if(!obj->IsInitialize()){
+			if(!isPermanent){
 				pComObj = GetOtSlaveK2hdkcComSetAll(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 			}else{
+				if(!stateLock.try_lock()){
+					Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
+				if(!obj->IsInitializeHasLock()){
+					Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+					return env.Undefined();
+				}
 				pComObj = GetPmSlaveK2hdkcComSetAll(&(obj->_k2hdkcslave));
 			}
 			if(!pComObj){
@@ -2452,7 +2636,7 @@ Napi::Value K2hdkcNode::SetAll(const Napi::CallbackInfo& info)
 				return env.Undefined();
 			}
 			// set value and subkeys
-			result = pComObj->CommandSend(reinterpret_cast<const unsigned char*>(strkey.c_str()), strkey.length() + 1, (strval.empty() ? NULL : reinterpret_cast<const unsigned char*>(strval.c_str())), (strval.empty() ? 0 : strval.length() + 1), bysubkeys, skeylen, NULL, 0UL, &rescode);
+			result = pComObj->CommandSend(reinterpret_cast<const unsigned char*>(strkey.c_str()), strkey.length() + 1, (strval.empty() ? NULL : reinterpret_cast<const unsigned char*>(strval.c_str())), (strval.empty() ? 0 : strval.length() + 1), (bysubkeys.empty() ? NULL : bysubkeys.data()), bysubkeys.size(), NULL, 0UL, &rescode);
 			DKC_DELETE(pComObj);
 		}
 		return Napi::Boolean::New(env, result);
@@ -2520,6 +2704,12 @@ Napi::Value K2hdkcNode::Remove(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -2536,7 +2726,7 @@ Napi::Value K2hdkcNode::Remove(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -2579,14 +2769,25 @@ Napi::Value K2hdkcNode::Remove(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		RemoveWorker*	worker = new RemoveWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, is_subkeys);
+		RemoveWorker*	worker = new RemoveWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, is_subkeys);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComDel*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComDel(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComDel(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -2680,6 +2881,12 @@ Napi::Value K2hdkcNode::Rename(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -2696,7 +2903,7 @@ Napi::Value K2hdkcNode::Rename(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -2881,14 +3088,25 @@ Napi::Value K2hdkcNode::Rename(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		RenameWorker*	worker = new RenameWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strold, strnew, strparent, attrchk, strpass, expire);
+		RenameWorker*	worker = new RenameWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strold, strnew, strparent, attrchk, strpass, expire);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComRen*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComRen(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComRen(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -2985,6 +3203,12 @@ Napi::Value K2hdkcNode::QueuePush(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -3001,7 +3225,7 @@ Napi::Value K2hdkcNode::QueuePush(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -3226,14 +3450,25 @@ Napi::Value K2hdkcNode::QueuePush(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		QueuePushWorker*	worker = new QueuePushWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strprefix, strkey, strval, is_fifo, attrchk, strpass, expire);
+		QueuePushWorker*	worker = new QueuePushWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strprefix, strkey, strval, is_fifo, attrchk, strpass, expire);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComQPush*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComQPush(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComQPush(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -3324,6 +3559,12 @@ Napi::Value K2hdkcNode::QueuePop(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -3340,7 +3581,7 @@ Napi::Value K2hdkcNode::QueuePop(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -3433,14 +3674,25 @@ Napi::Value K2hdkcNode::QueuePop(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		QueuePopWorker*	worker = new QueuePopWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strprefix, is_fifo, is_key_queue, strpass);
+		QueuePopWorker*	worker = new QueuePopWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strprefix, is_fifo, is_key_queue, strpass);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComQPop*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComQPop(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComQPop(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -3565,6 +3817,12 @@ Napi::Value K2hdkcNode::QueueRemove(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -3581,7 +3839,7 @@ Napi::Value K2hdkcNode::QueueRemove(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -3741,14 +3999,25 @@ Napi::Value K2hdkcNode::QueueRemove(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		QueueRemoveWorker*	worker = new QueueRemoveWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strprefix, count, is_fifo, is_key_queue, strpass);
+		QueueRemoveWorker*	worker = new QueueRemoveWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strprefix, count, is_fifo, is_key_queue, strpass);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComQDel*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComQDel(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComQDel(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -3837,6 +4106,12 @@ Napi::Value K2hdkcNode::CasInit(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -3853,7 +4128,7 @@ Napi::Value K2hdkcNode::CasInit(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -3956,14 +4231,25 @@ Napi::Value K2hdkcNode::CasInit(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		CasInitWorker*	worker = new CasInitWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, value, strpass, expire);
+		CasInitWorker*	worker = new CasInitWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, value, strpass, expire);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComCasInit*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComCasInit(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComCasInit(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -4037,6 +4323,12 @@ Napi::Value K2hdkcNode::CasGet(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -4053,7 +4345,7 @@ Napi::Value K2hdkcNode::CasGet(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -4100,14 +4392,25 @@ Napi::Value K2hdkcNode::CasGet(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		CasGetWorker*	worker = new CasGetWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, strpass);
+		CasGetWorker*	worker = new CasGetWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, strpass);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComCasGet*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComCasGet(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComCasGet(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -4202,6 +4505,12 @@ Napi::Value K2hdkcNode::CasSet(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -4218,7 +4527,7 @@ Napi::Value K2hdkcNode::CasSet(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -4303,14 +4612,25 @@ Napi::Value K2hdkcNode::CasSet(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		CasSetWorker*	worker = new CasSetWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, oldval, newval, strpass, expire);
+		CasSetWorker*	worker = new CasSetWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, oldval, newval, strpass, expire);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComCasSet*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComCasSet(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComCasSet(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){
@@ -4393,6 +4713,12 @@ Napi::Value K2hdkcNode::CasIncDec(const Napi::CallbackInfo& info)
 	}
 	K2hdkcNode*		obj		= Napi::ObjectWrap<K2hdkcNode>::Unwrap(info.This().As<Napi::Object>());
 
+	bool isPermanent;
+	if(!obj->IsInitialize(isPermanent)){
+		Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+		return env.Undefined();
+	}
+
 	// initial callback comes from emitter map if set
 	Napi::Function				maybeCallback;
 	bool						hasCallback		= false;
@@ -4409,7 +4735,7 @@ Napi::Value K2hdkcNode::CasIncDec(const Napi::CallbackInfo& info)
 	std::string	cuk;
 	bool		auto_rejoin		= false;
 	bool		no_giveup_rejoin= false;
-	if(!K2hdkcNode::ParseArgumentsForOnetime(info, obj, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
+	if(!K2hdkcNode::ParseArgumentsForOnetime(info, isPermanent, argpos, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin)){
 		return env.Undefined();
 	}
 
@@ -4520,14 +4846,25 @@ Napi::Value K2hdkcNode::CasIncDec(const Napi::CallbackInfo& info)
 
 	// work
 	if(hasCallback){
-		CasIncDecWorker*	worker = new CasIncDecWorker(maybeCallback, obj->_k2hdkcslave, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, is_increment, strpass, expire);
+		CasIncDecWorker*	worker = new CasIncDecWorker(maybeCallback, info.This().As<Napi::Object>(), obj->_k2hdkcslave, obj->_stateMutex, isPermanent, conf, ctlport, cuk, auto_rejoin, no_giveup_rejoin, strkey, is_increment, strpass, expire);
 		worker->Queue();
 		return Napi::Boolean::New(env, true);
 	}else{
+		// Async commands lock in Execute(); protect only synchronous permanent I/O here.
+		std::shared_lock<std::shared_mutex> stateLock(obj->_stateMutex, std::defer_lock);
+
 		K2hdkcComCasIncDec*	pComObj;
-		if(!obj->IsInitialize()){
+		if(!isPermanent){
 			pComObj = GetOtSlaveK2hdkcComCasIncDec(conf.c_str(), ctlport, (cuk.empty() ? NULL : cuk.c_str()), auto_rejoin, no_giveup_rejoin);
 		}else{
+			if(!stateLock.try_lock()){
+				Napi::Error::New(env, "The connection is being initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
+			if(!obj->IsInitializeHasLock()){
+				Napi::Error::New(env, "Permanent slaveobj is not initialized.").ThrowAsJavaScriptException();
+				return env.Undefined();
+			}
 			pComObj = GetPmSlaveK2hdkcComCasIncDec(&(obj->_k2hdkcslave));
 		}
 		if(!pComObj){

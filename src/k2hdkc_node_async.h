@@ -27,16 +27,16 @@
 //---------------------------------------------------------
 // InitWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class InitWorker : public Napi::AsyncWorker
 {
 	public:
-		InitWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin)
+		InitWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin)
 		{
 			_callbackRef.Ref();
 		}
@@ -52,6 +52,9 @@ class InitWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
+			// Initialization mutates the shared slave and must exclude all users.
+			std::unique_lock<std::shared_mutex> stateLock(_stateMutex);
+
 			if(_conf.empty()){
 				SetError("No configuration is associated to async worker");
 				return;
@@ -98,8 +101,10 @@ class InitWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -110,16 +115,16 @@ class InitWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // GetValueWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& subkey, bool is_check_attr, const std::string& pass)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& subkey, bool is_check_attr, const std::string& pass)
 // Callback function:	function(string error[, string value])
 //
 //---------------------------------------------------------
 class GetValueWorker : public Napi::AsyncWorker
 {
 	public:
-		GetValueWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& subkey, bool is_check_attr, const std::string& pass) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _strsubkey(subkey), _attrchk(is_check_attr), _strpass(pass), _is_result_set(false), _strresult("")
+		GetValueWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& subkey, bool is_check_attr, const std::string& pass) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _strsubkey(subkey), _attrchk(is_check_attr), _strpass(pass), _is_result_set(false), _strresult("")
 		{
 			_callbackRef.Ref();
 		}
@@ -135,11 +140,9 @@ class GetValueWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+			bool isStateLocked = false;
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -150,9 +153,20 @@ class GetValueWorker : public Napi::AsyncWorker
 			if(!_strsubkey.empty()){
 				// subkey is specified, thus need to check the key has it.
 				K2hdkcComGetSubkeys*	pSubComObj;
-				if(!_slaveobj.GetChmCntrlObject()){
+				if(!_isPermanent){
+					if(_conf.empty()){
+						SetError("No configuration is associated to async worker");
+						return;
+					}
 					pSubComObj = GetOtSlaveK2hdkcComGetSubkeys(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 				}else{
+					stateLock.lock();
+					isStateLocked = true;
+
+					if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+						SetError("Permanent slaveobj is not initialized for async worker");
+						return;
+					}
 					pSubComObj = GetPmSlaveK2hdkcComGetSubkeys(&_slaveobj);
 				}
 				if(!pSubComObj){
@@ -191,9 +205,21 @@ class GetValueWorker : public Napi::AsyncWorker
 
 			// get value
 			K2hdkcComGet*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComGet(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				if(!isStateLocked){
+					stateLock.lock();
+					//isStateLocked = true;				// value is never used after here
+				}
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComGet(&_slaveobj);
 			}
 			if(!pComObj){
@@ -245,8 +271,11 @@ class GetValueWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -265,16 +294,16 @@ class GetValueWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // GetSubkeysWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_check_attr)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_check_attr)
 // Callback function:	function(string error, array subkeys)
 //
 //---------------------------------------------------------
 class GetSubkeysWorker : public Napi::AsyncWorker
 {
 	public:
-		GetSubkeysWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_check_attr) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _attrchk(is_check_attr)
+		GetSubkeysWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_check_attr) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _attrchk(is_check_attr)
 		{
 			_callbackRef.Ref();
 		}
@@ -290,11 +319,8 @@ class GetSubkeysWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -302,9 +328,18 @@ class GetSubkeysWorker : public Napi::AsyncWorker
 
 			// get command object
 			K2hdkcComGetSubkeys*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComGetSubkeys(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComGetSubkeys(&_slaveobj);
 			}
 			if(!pComObj){
@@ -374,8 +409,11 @@ class GetSubkeysWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -391,16 +429,16 @@ class GetSubkeysWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // GetAttrsWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key)
 // Callback function:	function(string error, array attribute_keys)
 //
 //---------------------------------------------------------
 class GetAttrsWorker : public Napi::AsyncWorker
 {
 	public:
-		GetAttrsWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key)
+		GetAttrsWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key)
 		{
 			_callbackRef.Ref();
 		}
@@ -416,11 +454,8 @@ class GetAttrsWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -428,9 +463,18 @@ class GetAttrsWorker : public Napi::AsyncWorker
 
 			// get command object
 			K2hdkcComGetAttrs*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComGetAttrs(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComGetAttrs(&_slaveobj);
 			}
 			if(!pComObj){
@@ -500,8 +544,11 @@ class GetAttrsWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -515,16 +562,16 @@ class GetAttrsWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // SetValueWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string* pval, const std::string* psubkey, const std::string* ppass, const time_t input_expire)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string* pval, const std::string* psubkey, const std::string* ppass, const time_t input_expire)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class SetValueWorker : public Napi::AsyncWorker
 {
 	public:
-		SetValueWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string* pval, const std::string* psubkey, const std::string* ppass, const time_t input_expire) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _is_val_set(NULL != pval), _strval(pval ? *pval : ""), _is_subkey_set(NULL != psubkey), _strsubkey(psubkey ? *psubkey : ""), _is_pass_set(NULL != ppass), _strpass(ppass ? *ppass : ""), _expire(input_expire)
+		SetValueWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string* pval, const std::string* psubkey, const std::string* ppass, const time_t input_expire) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _is_val_set(NULL != pval), _strval(pval ? *pval : ""), _is_subkey_set(NULL != psubkey), _strsubkey(psubkey ? *psubkey : ""), _is_pass_set(NULL != ppass), _strpass(ppass ? *ppass : ""), _expire(input_expire)
 		{
 			_callbackRef.Ref();
 		}
@@ -540,11 +587,8 @@ class SetValueWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -555,9 +599,18 @@ class SetValueWorker : public Napi::AsyncWorker
 			if(_is_subkey_set){
 				// subkey is specified, set value into subkey
 				K2hdkcComAddSubkey*	pComObj;
-				if(!_slaveobj.GetChmCntrlObject()){
+				if(!_isPermanent){
+					if(_conf.empty()){
+						SetError("No configuration is associated to async worker");
+						return;
+					}
 					pComObj = GetOtSlaveK2hdkcComAddSubkey(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 				}else{
+					stateLock.lock();
+					if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+						SetError("Permanent slaveobj is not initialized for async worker");
+						return;
+					}
 					pComObj = GetPmSlaveK2hdkcComAddSubkey(&_slaveobj);
 				}
 				if(!pComObj){
@@ -571,9 +624,18 @@ class SetValueWorker : public Napi::AsyncWorker
 			}else{
 				// set value to key
 				K2hdkcComSet*	pComObj;
-				if(!_slaveobj.GetChmCntrlObject()){
+				if(!_isPermanent){
+					if(_conf.empty()){
+						SetError("No configuration is associated to async worker");
+						return;
+					}
 					pComObj = GetOtSlaveK2hdkcComSet(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 				}else{
+					stateLock.lock();
+					if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+						SetError("Permanent slaveobj is not initialized for async worker");
+						return;
+					}
 					pComObj = GetPmSlaveK2hdkcComSet(&_slaveobj);
 				}
 				if(!pComObj){
@@ -616,8 +678,11 @@ class SetValueWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -637,22 +702,22 @@ class SetValueWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // SetSubkeysWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, unsigned char* psubkeys, size_t subkeylength)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, unsigned char* psubkeys, size_t subkeylength)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class SetSubkeysWorker : public Napi::AsyncWorker
 {
 	public:
-		SetSubkeysWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, unsigned char* psubkeys, size_t subkeylength) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _bysubkeys(NULL), _skeylen(0)
+		SetSubkeysWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, unsigned char* psubkeys, size_t subkeylength) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _bysubkeys(NULL), _skeylen(0)
 		{
 			_callbackRef.Ref();
 
 			if(psubkeys && 0UL < subkeylength){
 				_bysubkeys	= k2hbindup(psubkeys, subkeylength);
-				_skeylen		= subkeylength;
+				_skeylen	= subkeylength;
 			}
 		}
 
@@ -668,11 +733,8 @@ class SetSubkeysWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -680,9 +742,18 @@ class SetSubkeysWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComSetSubkeys*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComSetSubkeys(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComSetSubkeys(&_slaveobj);
 			}
 			if(!pComObj){
@@ -739,8 +810,11 @@ class SetSubkeysWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -755,22 +829,22 @@ class SetSubkeysWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // SetAllWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& val, unsigned char* psubkeys, size_t subkeylength, const std::string& pass, const time_t input_expire)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& val, unsigned char* psubkeys, size_t subkeylength, const std::string& pass, const time_t input_expire)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class SetAllWorker : public Napi::AsyncWorker
 {
 	public:
-		SetAllWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& val, unsigned char* psubkeys, size_t subkeylength, const std::string& pass, const time_t input_expire) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _strval(val), _bysubkeys(NULL), _skeylen(0), _strpass(pass), _expire(input_expire)
+		SetAllWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& val, unsigned char* psubkeys, size_t subkeylength, const std::string& pass, const time_t input_expire) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _strval(val), _bysubkeys(NULL), _skeylen(0), _strpass(pass), _expire(input_expire)
 		{
 			_callbackRef.Ref();
 
 			if(psubkeys && 0UL < subkeylength){
 				_bysubkeys	= k2hbindup(psubkeys, subkeylength);
-				_skeylen		= subkeylength;
+				_skeylen	= subkeylength;
 			}
 		}
 
@@ -786,11 +860,8 @@ class SetAllWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -802,9 +873,18 @@ class SetAllWorker : public Napi::AsyncWorker
 			if(!_strpass.empty() && 0 < _expire){
 				// set value with passphrase and expire, then the operation is separated.
 				K2hdkcComSet*	pComObj;
-				if(!_slaveobj.GetChmCntrlObject()){
+				if(!_isPermanent){
+					if(_conf.empty()){
+						SetError("No configuration is associated to async worker");
+						return;
+					}
 					pComObj = GetOtSlaveK2hdkcComSet(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 				}else{
+					stateLock.lock();
+					if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+						SetError("Permanent slaveobj is not initialized for async worker");
+						return;
+					}
 					pComObj = GetPmSlaveK2hdkcComSet(&_slaveobj);
 				}
 				if(!pComObj){
@@ -819,7 +899,7 @@ class SetAllWorker : public Napi::AsyncWorker
 				// set subkeys
 				if(result && _bysubkeys && 0UL < _skeylen){
 					K2hdkcComSetSubkeys*	pSubComObj;
-					if(!_slaveobj.GetChmCntrlObject()){
+					if(!_isPermanent){
 						pSubComObj = GetOtSlaveK2hdkcComSetSubkeys(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 					}else{
 						pSubComObj = GetPmSlaveK2hdkcComSetSubkeys(&_slaveobj);
@@ -837,9 +917,18 @@ class SetAllWorker : public Napi::AsyncWorker
 			}else{
 				// no passphrase and no expire, then one action
 				K2hdkcComSetAll*	pComObj;
-				if(!_slaveobj.GetChmCntrlObject()){
+				if(!_isPermanent){
+					if(_conf.empty()){
+						SetError("No configuration is associated to async worker");
+						return;
+					}
 					pComObj = GetOtSlaveK2hdkcComSetAll(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 				}else{
+					stateLock.lock();
+					if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+						SetError("Permanent slaveobj is not initialized for async worker");
+						return;
+					}
 					pComObj = GetPmSlaveK2hdkcComSetAll(&_slaveobj);
 				}
 				if(!pComObj){
@@ -884,8 +973,11 @@ class SetAllWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -903,16 +995,16 @@ class SetAllWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // RemoveWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_del_subkeys)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_del_subkeys)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class RemoveWorker : public Napi::AsyncWorker
 {
 	public:
-		RemoveWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_del_subkeys) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _is_subkeys(is_del_subkeys)
+		RemoveWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_del_subkeys) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _is_subkeys(is_del_subkeys)
 		{
 			_callbackRef.Ref();
 		}
@@ -928,11 +1020,8 @@ class RemoveWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -940,9 +1029,18 @@ class RemoveWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComDel*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComDel(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComDel(&_slaveobj);
 			}
 			if(!pComObj){
@@ -987,8 +1085,11 @@ class RemoveWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -1002,16 +1103,16 @@ class RemoveWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // RenameWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& oldkey, const std::string& newkey, const std::string& parentkey, bool is_check_attr, const std::string& pass, const time_t input_expire)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& oldkey, const std::string& newkey, const std::string& parentkey, bool is_check_attr, const std::string& pass, const time_t input_expire)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class RenameWorker : public Napi::AsyncWorker
 {
 	public:
-		RenameWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& oldkey, const std::string& newkey, const std::string& parentkey, bool is_check_attr, const std::string& pass, const time_t input_expire) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strold(oldkey), _strnew(newkey), _strparent(parentkey), _attrchk(is_check_attr), _strpass(pass), _expire(input_expire)
+		RenameWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& oldkey, const std::string& newkey, const std::string& parentkey, bool is_check_attr, const std::string& pass, const time_t input_expire) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strold(oldkey), _strnew(newkey), _strparent(parentkey), _attrchk(is_check_attr), _strpass(pass), _expire(input_expire)
 		{
 			_callbackRef.Ref();
 		}
@@ -1027,11 +1128,8 @@ class RenameWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strold.empty() || _strnew.empty()){
 				SetError("Specified source(old) key or destination(new) key name is empty(null)");
 				return;
@@ -1039,9 +1137,18 @@ class RenameWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComRen*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComRen(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComRen(&_slaveobj);
 			}
 			if(!pComObj){
@@ -1086,8 +1193,11 @@ class RenameWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -1105,16 +1215,16 @@ class RenameWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // QueuePushWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, const std::string& key, const std::string& val, bool is_fifo_type, bool is_check_attr, const std::string& pass, const time_t input_expire)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, const std::string& key, const std::string& val, bool is_fifo_type, bool is_check_attr, const std::string& pass, const time_t input_expire)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class QueuePushWorker : public Napi::AsyncWorker
 {
 	public:
-		QueuePushWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, const std::string& key, const std::string& val, bool is_fifo_type, bool is_check_attr, const std::string& pass, const time_t input_expire) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strprefix(prefix), _strkey(key), _strval(val), _is_fifo(is_fifo_type), _attrchk(is_check_attr), _strpass(pass), _expire(input_expire)
+		QueuePushWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, const std::string& key, const std::string& val, bool is_fifo_type, bool is_check_attr, const std::string& pass, const time_t input_expire) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strprefix(prefix), _strkey(key), _strval(val), _is_fifo(is_fifo_type), _attrchk(is_check_attr), _strpass(pass), _expire(input_expire)
 		{
 			_callbackRef.Ref();
 		}
@@ -1130,11 +1240,8 @@ class QueuePushWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strprefix.empty() || _strval.empty()){
 				SetError("Specified prefix or value is empty(null)");
 				return;
@@ -1142,9 +1249,18 @@ class QueuePushWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComQPush*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComQPush(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComQPush(&_slaveobj);
 			}
 			if(!pComObj){
@@ -1196,8 +1312,11 @@ class QueuePushWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -1216,16 +1335,16 @@ class QueuePushWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // QueuePopWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, bool is_fifo_type, bool is_key_queue_type, const std::string& pass)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, bool is_fifo_type, bool is_key_queue_type, const std::string& pass)
 // Callback function:	function(string error[[, string key], string value])
 //
 //---------------------------------------------------------
 class QueuePopWorker : public Napi::AsyncWorker
 {
 	public:
-		QueuePopWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, bool is_fifo_type, bool is_key_queue_type, const std::string& pass) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strprefix(prefix), _is_fifo(is_fifo_type), _is_key_queue(is_key_queue_type), _strpass(pass), _is_res_key_set(false), _strreskey(""), _is_res_val_set(false), _strresval("")
+		QueuePopWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, bool is_fifo_type, bool is_key_queue_type, const std::string& pass) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strprefix(prefix), _is_fifo(is_fifo_type), _is_key_queue(is_key_queue_type), _strpass(pass), _is_res_key_set(false), _strreskey(""), _is_res_val_set(false), _strresval("")
 		{
 			_callbackRef.Ref();
 		}
@@ -1241,11 +1360,8 @@ class QueuePopWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strprefix.empty()){
 				SetError("Specified prefix is empty(null)");
 				return;
@@ -1253,9 +1369,18 @@ class QueuePopWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComQPop*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComQPop(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComQPop(&_slaveobj);
 			}
 			if(!pComObj){
@@ -1344,8 +1469,11 @@ class QueuePopWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -1366,16 +1494,16 @@ class QueuePopWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // QueueRemoveWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, int remove_count, bool is_fifo_type, bool is_key_queue_type, const std::string& pass)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, int remove_count, bool is_fifo_type, bool is_key_queue_type, const std::string& pass)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class QueueRemoveWorker : public Napi::AsyncWorker
 {
 	public:
-		QueueRemoveWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, int remove_count, bool is_fifo_type, bool is_key_queue_type, const std::string& pass) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strprefix(prefix), _rmcount(remove_count), _is_fifo(is_fifo_type), _is_key_queue(is_key_queue_type), _strpass(pass)
+		QueueRemoveWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& prefix, int remove_count, bool is_fifo_type, bool is_key_queue_type, const std::string& pass) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strprefix(prefix), _rmcount(remove_count), _is_fifo(is_fifo_type), _is_key_queue(is_key_queue_type), _strpass(pass)
 		{
 			_callbackRef.Ref();
 		}
@@ -1391,11 +1519,8 @@ class QueueRemoveWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strprefix.empty()){
 				SetError("Specified prefix is empty(null)");
 				return;
@@ -1403,9 +1528,18 @@ class QueueRemoveWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComQDel*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComQDel(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComQDel(&_slaveobj);
 			}
 			if(!pComObj){
@@ -1457,8 +1591,11 @@ class QueueRemoveWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -1475,16 +1612,16 @@ class QueueRemoveWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // CasInitWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, uint32_t val, const std::string& pass, const time_t input_expire)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, uint32_t val, const std::string& pass, const time_t input_expire)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class CasInitWorker : public Napi::AsyncWorker
 {
 	public:
-		CasInitWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, uint32_t val, const std::string& pass, const time_t input_expire) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _value(val), _strpass(pass), _expire(input_expire)
+		CasInitWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, uint32_t val, const std::string& pass, const time_t input_expire) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _value(val), _strpass(pass), _expire(input_expire)
 		{
 			_callbackRef.Ref();
 		}
@@ -1500,11 +1637,8 @@ class CasInitWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -1512,9 +1646,18 @@ class CasInitWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComCasInit*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComCasInit(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComCasInit(&_slaveobj);
 			}
 			if(!pComObj){
@@ -1558,8 +1701,11 @@ class CasInitWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -1575,16 +1721,16 @@ class CasInitWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // CasGetWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& pass)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& pass)
 // Callback function:	function(string error[, int value])
 //
 //---------------------------------------------------------
 class CasGetWorker : public Napi::AsyncWorker
 {
 	public:
-		CasGetWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& pass) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _strpass(pass), _resvalue(0)
+		CasGetWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, const std::string& pass) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _strpass(pass), _resvalue(0)
 		{
 			_callbackRef.Ref();
 		}
@@ -1600,11 +1746,8 @@ class CasGetWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -1612,9 +1755,18 @@ class CasGetWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComCasGet*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComCasGet(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComCasGet(&_slaveobj);
 			}
 			if(!pComObj){
@@ -1663,8 +1815,11 @@ class CasGetWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -1679,16 +1834,16 @@ class CasGetWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // CasSetWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, uint32_t oldvalue, uint32_t newvalue, const std::string& pass, const time_t input_expire)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, uint32_t oldvalue, uint32_t newvalue, const std::string& pass, const time_t input_expire)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class CasSetWorker : public Napi::AsyncWorker
 {
 	public:
-		CasSetWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, uint32_t oldvalue, uint32_t newvalue, const std::string& pass, const time_t input_expire) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _oldval(oldvalue), _newval(newvalue), _strpass(pass), _expire(input_expire)
+		CasSetWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, uint32_t oldvalue, uint32_t newvalue, const std::string& pass, const time_t input_expire) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _oldval(oldvalue), _newval(newvalue), _strpass(pass), _expire(input_expire)
 		{
 			_callbackRef.Ref();
 		}
@@ -1704,11 +1859,8 @@ class CasSetWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -1716,9 +1868,18 @@ class CasSetWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComCasSet*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComCasSet(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComCasSet(&_slaveobj);
 			}
 			if(!pComObj){
@@ -1762,8 +1923,11 @@ class CasSetWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;
@@ -1780,16 +1944,16 @@ class CasSetWorker : public Napi::AsyncWorker
 //---------------------------------------------------------
 // CasIncDecWorker class
 //
-// Constructor:			constructor(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_increment_type, const std::string& pass, const time_t input_expire)
+// Constructor:			constructor(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_increment_type, const std::string& pass, const time_t input_expire)
 // Callback function:	function(string error)
 //
 //---------------------------------------------------------
 class CasIncDecWorker : public Napi::AsyncWorker
 {
 	public:
-		CasIncDecWorker(const Napi::Function& callback, K2hdkcSlave& slaveobj, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_increment_type, const std::string& pass, const time_t input_expire) :
-			Napi::AsyncWorker(callback), _callbackRef(Napi::Persistent(callback)),
-			_slaveobj(slaveobj), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _is_increment(is_increment_type), _strpass(pass), _expire(input_expire)
+		CasIncDecWorker(const Napi::Function& callback, const Napi::Object& owner, K2hdkcSlave& slaveobj, std::shared_mutex& state_mutex, bool is_permanent, const std::string& configuration, int control_port, const std::string& inputcuk, bool is_auto_rejoin, bool is_nogiveup_rejoin, const std::string& key, bool is_increment_type, const std::string& pass, const time_t input_expire) :
+			Napi::AsyncWorker(callback), _ownerRef(Napi::Persistent(owner)), _callbackRef(Napi::Persistent(callback)),
+			_slaveobj(slaveobj), _stateMutex(state_mutex), _isPermanent(is_permanent), _conf(configuration), _ctlport(control_port), _cuk(inputcuk), _auto_rejoin(is_auto_rejoin), _no_giveup_rejoin(is_nogiveup_rejoin), _strkey(key), _is_increment(is_increment_type), _strpass(pass), _expire(input_expire)
 		{
 			_callbackRef.Ref();
 		}
@@ -1805,11 +1969,8 @@ class CasIncDecWorker : public Napi::AsyncWorker
 		// Run on worker thread
 		void Execute() override
 		{
-			if(!_slaveobj.GetChmCntrlObject() && _conf.empty()){
-				// onetime connection mode needs configuration
-				SetError("No configuration is associated to async worker");
-				return;
-			}
+			std::shared_lock<std::shared_mutex> stateLock(_stateMutex, std::defer_lock);
+
 			if(_strkey.empty()){
 				SetError("Specified key is empty(null)");
 				return;
@@ -1817,9 +1978,18 @@ class CasIncDecWorker : public Napi::AsyncWorker
 
 			// work
 			K2hdkcComCasIncDec*	pComObj;
-			if(!_slaveobj.GetChmCntrlObject()){
+			if(!_isPermanent){
+				if(_conf.empty()){
+					SetError("No configuration is associated to async worker");
+					return;
+				}
 				pComObj = GetOtSlaveK2hdkcComCasIncDec(_conf.c_str(), _ctlport, (_cuk.empty() ? NULL : _cuk.c_str()), _auto_rejoin, _no_giveup_rejoin);
 			}else{
+				stateLock.lock();
+				if(!_slaveobj.GetChmCntrlObject()){		// == IsInitialized
+					SetError("Permanent slaveobj is not initialized for async worker");
+					return;
+				}
 				pComObj = GetPmSlaveK2hdkcComCasIncDec(&_slaveobj);
 			}
 			if(!pComObj){
@@ -1867,8 +2037,11 @@ class CasIncDecWorker : public Napi::AsyncWorker
 		}
 
 	private:
+		Napi::ObjectReference	_ownerRef;		// Keep the owner alive until worker destruction, including callback delivery.
 		Napi::FunctionReference	_callbackRef;
 		K2hdkcSlave&			_slaveobj;
+		std::shared_mutex&		_stateMutex;
+		const bool				_isPermanent;
 		std::string				_conf;
 		int16_t					_ctlport;
 		std::string				_cuk;

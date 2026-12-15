@@ -88,6 +88,10 @@ declare namespace k2hdkc
 		// Methods (Callback can be called)
 		//-----------------------------------------------------
 		// initialize on server
+		//
+		// [NOTE]
+		// Returns false without starting initialization when the shared connection is busy.
+		//
 		init(conf: string, cb?: K2hdkcInitCallback): boolean;
 		init(conf: string, port: number, cb?: K2hdkcInitCallback): boolean;
 		init(conf: string, port: number, cuk: string | null, cb?: K2hdkcInitCallback): boolean;
@@ -620,6 +624,11 @@ declare namespace k2hdkc
 		// Methods (no callback)
 		//-----------------------------------------------------
 		// clean/clear
+		//
+		// [NOTE]
+		// Returns false while the shared connection is in use; retry after the operation completes.
+		// Onetime commands use a separate connection and do not hold the shared connection lock.
+		//
 		clean(): boolean;
 		clear(): boolean;
 
