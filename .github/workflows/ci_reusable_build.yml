@@ -51,6 +51,7 @@ jobs:
           - rockylinux:8
           - fedora:45
           - fedora:44
+          - alpine:3.25
           - alpine:3.24
           - alpine:3.23
           - alpine:3.22
